@@ -68,7 +68,7 @@ do
 			{% if ansible_facts['hostname'] != 'amber' %}
 				for j in address thread leak
 				do
-					perlbrew install -n -j{{ ansible_facts['processor_count'] }} perl-$i -Accflags="-fsanitize=$j -g -O2" --thread -Aldflags="-fsanitize=$j -g" -Dusedevel --as perl-$i-sanitize-$j -Alddflags="-shared -O2 -L/usr/local/lib -fstack-protector-string -fsanitize=$j -g" -Dcc=$CC
+					perlbrew install -n -j{{ ansible_facts['processor_count'] }} perl-$i -Accflags="-fsanitize=$j -g -O2" --thread -Aldflags="-fsanitize=$j -g" -Dusedevel --as perl-$i-sanitize-$j -Alddlflags="-shared -O2 -L/usr/local/lib -fstack-protector-strong -fsanitize=$j -g" -Dcc=$CC
 					cd $PERLBREW_ROOT/perls/perl-$i-sanitize-$j/bin && ln perl5.* perl
 				done
 			{% endif %}
