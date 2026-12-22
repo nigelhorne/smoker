@@ -53,7 +53,7 @@ do
 	# perl -MCPAN -e 'CPAN::Shell->upgrade'
 
 	# CPAN::SQLite is broken. The author blames testers rather than
-	#	fixing his code. So try harder to force an installation
+	#	fixes his code. So try harder to force an installation
 	perl -MCPAN -e 'CPAN::Shell->install("App::cpm")' 2> /dev/null
 	cpm install --global --no-test CPAN::SQLite
 done
