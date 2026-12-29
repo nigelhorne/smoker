@@ -58,9 +58,9 @@ BEGIN {
 	if(scalar(@needfull)) {
 		my $list = join(' ', @needfull);
 		print "Installing $list\n";
-		# system("cpan -i $list");
 		$ENV{'PERL_MM_USE_DEFAULT'} = 1;
-		system('perl -MCPAN -e \'CPAN::Shell->install("' . join('", "', @needfull) . '")\'');
+		# The perl running this, which need not be the first on the PATH
+		system($^X, '-MCPAN', '-e', 'CPAN::Shell->install(@ARGV)', @needfull);
 	}
 }
 
@@ -92,6 +92,8 @@ use File::Basename;
 use Sys::Syslog;
 use File::Temp;
 use FindBin qw($Bin);
+use lib "$Bin/../lib";
+use Smoker::Dist qw(is_safe_name latest_versions);
 use Fcntl qw(:flock);
 use Getopt::Std;
 use POSIX ":sys_wait_h";
@@ -174,9 +176,8 @@ foreach my $module(@modules) {
 if(scalar(@needfull)) {
 	my $list = join(' ', @needfull);
 	print "Installing $list\n";
-	# system("cpan -i $list");
 	$ENV{'PERL_MM_USE_DEFAULT'} = 1;
-	system('perl -MCPAN -e \'CPAN::Shell->install("' . join('", "', @needfull) . '")\'');
+	system($^X, '-MCPAN', '-e', 'CPAN::Shell->install(@ARGV)', @needfull);
 }
 
 foreach my $module(@modules) {
@@ -227,17 +228,19 @@ if(!$ENV{'TMPDIR'}) {
 		$tmpdir = undef;
 	}
 }
-$tmpdir //= File::Spec->tmpdir();
+$tmpdir ||= File::Spec->tmpdir();
 
 my %opts;
 getopts('dp:v', \%opts);
 
 if($ppf_is_installed) {
 	print 'Creating lock ',
-		File::Spec->catfile($tmpdir, 'cpan-test'),
+		File::Spec->catfile($tmpdir, 'cpan-test.pid'),
 		"\n"
 		if($opts{'v'});
-	$lock = Proc::PID::File->new(dir => $tmpdir, name => 'cpan-test.pid', verify => 1);
+	# smoker's lock too.  'verify' must match the command line of either program,
+	#	otherwise a lock held by smoker looks stale
+	$lock = Proc::PID::File->new(dir => $tmpdir, name => 'cpan-test', verify => 'smoker');
 } else {
 	$lockfile = File::Spec->catfile($tmpdir, 'cpan-test.pid');
 }
@@ -258,10 +261,9 @@ $opts{'v'} = 1 if($opts{'d'});
 
 local $SIG{TERM} = $SIG{INT} = $SIG{HUP} = sub {
 	print "quitting\n" if($opts{'v'});
-	if($ppf_is_installed) {
-		# FIXME:  causes unlink error in P:P:F if we're not currently running
-		$lock->release();
-	} else {
+	# Proc::PID::File removes the lock on exit only if it is ours.  Releasing it
+	#	here could delete the one that smoker is holding
+	if((!$ppf_is_installed) && -e $lockfile) {
 		unlink $lockfile;
 	}
 	exit 1;
@@ -296,7 +298,7 @@ if((!defined($ENV{'PERLBREW_ROOT'})) && (my $home = $ENV{'HOME'})) {
 	$ENV{'PERLBREW_ROOT'} = File::Spec->catfile($home, 'perl5', 'perlbrew');
 	$ENV{'PERLBREW_PATH'} = File::Spec->catfile($home, 'perl5', 'perlbrew', 'bin');
 	$ENV{'PERLBREW_HOME'} = File::Spec->catfile($home, '.perlbrew');
-	$ENV{'PATH'} .= File::Spec->catfile($home, 'perl5', 'perlbrew', 'bin');
+	$ENV{'PATH'} .= $Config{'path_sep'} . $ENV{'PERLBREW_PATH'};
 }
 
 $ENV{'CPAN_SQLITE_NO_LOG_FILES'} = 1;
@@ -336,28 +338,31 @@ if($opts{'d'}) {
 clean($clean_after_test);
 
 # Limit resources
-# Note that counter-intuitively these are not inherited through an exec()
+# These are inherited by child processes, including through exec()
 # If you're in a container you should also limit it there, e.g.:
 #	'docker run -m 1g'
 # This doesn't work on Cygwin or Windows
+my $max_memory = 512 * 1024 * 1024;
+# The same as testwrapper's "ulimit -f".  CPAN's Metadata file alone can be
+#	over 40MB
+my $max_file_size = 300000 * 1024;
 if(($^O ne 'cygwin') && ($^O ne 'MSWin32')) {
-	setrlimit(RLIMIT_DATA, 512 * 1024 * 1024, 256 * 1024 * 1024) or
+	setrlimit(RLIMIT_DATA, $max_memory, $max_memory) or
 		warn('Can\'t limit the data size - watch for memory usage');
 
 	if($^O ne 'solaris') {
 		# setrlimit(RLIMIT_RSS, 512 * 1024 * 1024, 64 * 1024 * 1024) or
 			# warn('Can\'t limit the RSS size - watch for memory usage');
-		setrlimit(RLIMIT_RSS, 512 * 1024 * 1024, 64 * 1024 * 1024);
+		setrlimit(RLIMIT_RSS, $max_memory, $max_memory);
 
-		# Big enough for the Metadata file
-		setrlimit(RLIMIT_FSIZE, 40 * 1024 * 1024, 10 * 1024 * 1024);
+		setrlimit(RLIMIT_FSIZE, $max_file_size, $max_file_size);
 		# setrlimit(RLIMIT_FSIZE, 40 * 1024 * 1024, 10 * 1024 * 1024) or
 			# warn('Can\'t limit the file size - watch for large temporary files');
 	}
 }
 
-my $logfile = File::Spec->catfile(File::Spec->tmpdir(), basename("$0.out"));
-my $errfile = File::Spec->catfile(File::Spec->tmpdir(), basename("$0.err"));
+my $logfile = File::Spec->catfile(File::Spec->tmpdir(), basename("$0-smoke.out"));
+my $errfile = File::Spec->catfile(File::Spec->tmpdir(), basename("$0-smoke.err"));
 
 while(1) {
 	# Not needed, but somehow it seems cleaner to close and reopen
@@ -385,31 +390,29 @@ while(1) {
 
 		chomp $dist;
 
+		# Anyone who can reach the port can send a name, and names end up in a
+		#	shell script and in Perl code
+		if(!is_safe_name($dist)) {
+			syslog('warning', 'Ignoring unsafe distribution name: %s', $dist);
+			next;
+		}
+
 		push @dists, $dist;
 	}
 
 	$s->close();
 
 	my $list;
-	my $lastdist;
 
-	foreach my $dist(reverse sort @dists) {
-		# Don't test earlier versions
-		if($dist =~ /^([A-Z0-9\-\/]+)[v\-\.]\d+/i) {
-			my $module = $1;
-			if($lastdist) {
-				# Ignore earlier version
-				# print "-$dist\n";
-				next if($module eq $lastdist);
-			}
-			$lastdist = $module;
-		} else {
-			print "$dist: didn't match regex\n" if($opts{'v'});
-		}
+	# Don't test earlier versions
+	foreach my $dist(reverse @{latest_versions(\@dists)}) {
+		# smokerupdate only sends a suffix when it isn't .tar.gz
+		my $file = ($dist =~ /\.tgz$/) ? $dist : "$dist.tar.gz";
+
 		if($list) {
 			$list .= ',';
 		}
-		$list .= "\\\"$dist.tar.gz\\\"";
+		$list .= "\\\"$file\\\"";
 	}
 
 	if(!defined($list)) {
@@ -572,21 +575,21 @@ sub timed_system {
 					print "Killing process family $child\n";
 				}
 				my @pidlist = ($child);
-				Proc::Killfam::killfam(18, @pidlist);
+				Proc::Killfam::killfam('CONT', @pidlist);
 				sleep 2;
-				Proc::Killfam::killfam(14, @pidlist);
+				Proc::Killfam::killfam('ALRM', @pidlist);
 				sleep 2;
-				Proc::Killfam::killfam(15, @pidlist);
+				Proc::Killfam::killfam('TERM', @pidlist);
 				sleep 2;
-				Proc::Killfam::killfam(9, @pidlist);
+				Proc::Killfam::killfam('KILL', @pidlist);
 				sleep 2;
-				kill 18, $child;
+				kill 'CONT', $child;
 				sleep 2;
-				kill 14, $child;
+				kill 'ALRM', $child;
 				sleep 2;
-				kill 15, $child;
+				kill 'TERM', $child;
 				sleep 2;
-				kill 9, $child;
+				kill 'KILL', $child;
 				sleep 2;
 
 				if(kill(0, $child)) {
@@ -606,15 +609,15 @@ sub timed_system {
 
 			if(kill(0, $child)) {
 				my @pidlist = ($child);
-				Proc::Killfam::killfam(18, @pidlist);
+				Proc::Killfam::killfam('CONT', @pidlist);
 				sleep 2;
-				Proc::Killfam::killfam(14, @pidlist);
+				Proc::Killfam::killfam('ALRM', @pidlist);
 				sleep 2;
-				Proc::Killfam::killfam(15, @pidlist);
+				Proc::Killfam::killfam('TERM', @pidlist);
 				sleep 2;
-				Proc::Killfam::killfam(9, @pidlist);
+				Proc::Killfam::killfam('KILL', @pidlist);
 				sleep 2;
-				kill 9, $child;
+				kill 'KILL', $child;
 			}
 			# TODO
 			# Elsif $rc != -1 - insert code like System module
@@ -646,3 +649,26 @@ sub clean {
 		File::Path::rmtree($build_dir);
 	}
 }
+
+__END__
+
+=head1 NAME
+
+smokerdaemon - smoke the distributions that smokerupdate announces
+
+=head1 SYNOPSIS
+
+smokerdaemon [-dv] [-p port]
+
+=head1 LIMITATIONS
+
+=over 4
+
+=item * Announcements are not authenticated, so anyone who can reach the port
+can choose which distributions are built and run.
+
+=item * Announcements sent while a batch is being tested are lost.
+
+=back
+
+=cut

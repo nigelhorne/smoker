@@ -37,3 +37,9 @@ jobs:
           echo Add other actions to build,
           echo test, and deploy your project.
           yamllint ansible/playbook.yml ansible/roles/smoker/tasks/main.yml ansible/roles/smoker/tasks/smoker.yml
+
+      # The tests use stub modules, so they neither install nor smoke anything
+      - name: Run the tests
+        run: |
+          sudo apt-get install -y libipc-system-simple-perl
+          prove -r t

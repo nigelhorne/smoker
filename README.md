@@ -92,7 +92,7 @@ This is experimental.
 
 # WITH DOCKER
 
-I use Docker images so that I can isolate several smokers running once.
+I use Docker images so that I can isolate several smokers running at once.
 You'll see that I use /mnt/CPAN as an NFS point for the CPAN modules,
 you'll probably want to change that to your local CPAN mirror.
 If you don't have a local mirror, this option isn't for you since
@@ -103,8 +103,8 @@ To build an image
 
     # test perl 5.28.1 listening for CPAN modules on port 21213
     cd dockerprojects
-    ./docker-build-image 5.28.1 21213
+    ./build-daemon-docker-image 5.28.1 21213
 
 To run an image
 
-    docker run --log-driver syslog --log-opt syslog-address=udp://loghost:42185 -dt --name perl-5.28.1-smoker --mount type=bind,src=/mnt/CPAN,dst=/mnt/CPAN,readonly -p 0.0.0.0:21213:21213/udp perl-5.28.1-smoker
+    docker run --log-driver syslog --log-opt syslog-address=udp://loghost:42185 -dt --name smoker-perl-5.28.1 --mount type=bind,src=/mnt/CPAN,dst=/mnt/CPAN,readonly -p 0.0.0.0:21213:21213/udp smoker-perl-5.28.1

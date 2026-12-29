@@ -21,12 +21,14 @@ use IO::Socket::INET;
 # You have to use https since CPAN 2.29, which breaks Squid caching, but I don't see a way around that
 # Now I have to use http again.  Not sure what gives here.
 # my $minicpan_command = '/usr/bin/minicpan -l /var/www/mirrors/CPAN -r http://cpan.metacpan.org/ -C ~njh/.minicpanrc';
-my $minicpan_command = '/usr/bin/minicpan -l /var/www/mirrors/CPAN -r http://www.cpan.org/ -C ~njh/.minicpanrc';
+my $minicpan_command = $ENV{'MINICPAN_COMMAND'}
+	|| '/usr/bin/minicpan -l /var/www/mirrors/CPAN -r http://www.cpan.org/ -C ~njh/.minicpanrc';
 # my $minicpan_command = '/usr/bin/minicpan -l /var/www/mirrors/CPAN -r http://cpan.mirror.constant.com/ -C ~njh/.minicpanrc';
 
 umask(022);
 
-open(my $pin, '-|', $minicpan_command);
+open(my $pin, '-|', $minicpan_command)
+	or die "Can't run $minicpan_command: $!";
 
 my $port = 21212;
 my $count = 0;
@@ -38,16 +40,18 @@ my $s = IO::Socket::INET->new(PeerPort => $port,
 
 while(my $line = <$pin>) {
 	next if($line =~ /\/perl-?[56][\.\/]/i);
-	next unless(($line =~ /^authors\/id\/(.+)\.tar\.gz/) || ($line =~ /^authors\/id\.(.+)\.tgz/));
-	my $dist = $1;
-	$dist .= "\n" if($dist !~ /\n$/);
-	$s->send($dist);
-	print $dist;
+	next unless($line =~ /^authors\/id\/(.+?)\.(tar\.gz|tgz)\b/);
+	# smokerdaemon assumes .tar.gz, so only other suffixes are sent
+	my $dist = ($2 eq 'tgz') ? "$1.tgz" : $1;
+	$s->send("$dist\n");
+	print "$dist\n";
 	sleep(1);	# Give the clients a chance to do something so they don't miss the message
 	$count++;
 }
 
-close $pin;
+# False if minicpan failed, but still announce what it did manage to fetch
+my $fetched = close $pin;
+my $status = $?;
 
 $s->send("\n") if($count);
 
@@ -60,4 +64,29 @@ if($count == 1) {
 }
 print "$msg\n";
 syslog 'info', $msg;
+if(!$fetched) {
+	syslog 'err', 'minicpan failed with wait status %d', $status;
+}
 closelog;
+
+die "minicpan failed with wait status $status\n" unless($fetched);
+
+__END__
+
+=head1 NAME
+
+smokerupdate - update a minicpan mirror and tell the smokers what is new
+
+=head1 SYNOPSIS
+
+smokerupdate
+
+=head1 ENVIRONMENT
+
+MINICPAN_COMMAND overrides the command used to update the mirror.
+
+=head1 LIMITATIONS
+
+The mirror's directory, its source and the port are fixed in the program.
+
+=cut

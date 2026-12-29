@@ -43,15 +43,17 @@ typeset -r NEWTMPDIR=${TMPDIR:-/tmp}/testwrapper.$$
 typeset -r ID=`id -u`
 
 # Ensure only one instance is running
-if [[ -d /run/user/$ID ]]; then
-	typeset -r LOCKFILE=/run/user/$ID/testwrapper.pid
+typeset -r RUNDIR=${XDG_RUNTIME_DIR:-/run/user/$ID}
+if [[ -d $RUNDIR ]]; then
+	typeset -r LOCKFILE=$RUNDIR/testwrapper.pid
 else
 	typeset -r LOCKFILE=${TMPDIR:-/tmp}/testwrapper.pid
 fi
 
 if [ -e ${LOCKFILE} ] && kill -0 `cat ${LOCKFILE}`; then
 	logger -t cpan "$0: already running"
-	exit
+	# Not success: the caller must not think that anything was tested
+	exit 75
 fi
 
 # Write the current process ID to the lock file

@@ -35,8 +35,6 @@ use utf8;
 use strict;
 use warnings;
 
-sub declared ($);
-
 my @needfull;
 
 BEGIN {
@@ -81,9 +79,9 @@ BEGIN {
 		}
 	}
 	if(scalar(@needfull)) {
-		# system('cpan -i ' . join(' ', @needfull));
-		print 'Running perl -MCPAN -e \'CPAN::Shell->install\("' . join('", "', @needfull), '")\'', "\n";
-		system('perl -MCPAN -e \'CPAN::Shell->install("' . join('", "', @needfull) . '")\'');
+		print "Installing @needfull with $^X\n";
+		# The perl running this, which need not be the first on the PATH
+		system($^X, '-MCPAN', '-e', 'CPAN::Shell->install(@ARGV)', @needfull);
 	}
 }
 
@@ -124,6 +122,8 @@ END {
 use File::Spec;
 use File::Basename;
 use FindBin qw($Bin);
+use lib "$Bin/../lib";
+use Smoker::Dist qw(is_safe_name latest_versions);
 use Fcntl qw(:flock);
 # use Sys::LoadAvg;	# Core dumps because the array isn't big enough. Bug report has been ignored
 use POSIX ":sys_wait_h";
@@ -169,6 +169,11 @@ if($mode eq 'cmd') {
 	@modules = ( 'Proc::Killfam' );
 }
 
+# Parse the options before looking at @ARGV, so that "smoker -v" doesn't think
+#	it has been given a number of minutes
+my %opts;
+getopts('dfiv', \%opts);
+
 # Only load HTTPS support if it's needed
 my @urllist = @{$CPAN::Config->{'urllist'}};
 foreach my $url(@urllist) {
@@ -190,9 +195,6 @@ foreach my $module(@modules) {
 	}
 }
 
-my %opts;
-getopts('dfiv', \%opts);
-
 if(($Config{'osname'} eq 'linux') && (!$opts{'f'})) {
 	# Only run inside a docker container
 	if(!-r '/proc/1/cgroup') {
@@ -206,11 +208,8 @@ if($opts{'d'}) {
 }
 
 if(scalar(@needfull)) {
-	# system('cpan -i ' . join(' ', @needfull));
-	if($opts{'v'}) {
-		print 'Running perl -MCPAN -e \'CPAN::Shell->install\("' . join('", "', @needfull), '")\'', "\n";
-	}
-	system('perl -MCPAN -e \'CPAN::Shell->install("' . join('", "', @needfull) . '")\'');
+	print "Installing @needfull with $^X\n" if($opts{'v'});
+	system($^X, '-MCPAN', '-e', 'CPAN::Shell->install(@ARGV)', @needfull);
 }
 
 foreach my $module(@modules) {
@@ -247,15 +246,9 @@ openlog('CPAN', 'cons,pid', 'user');
 
 my $cpan_lockfile = File::Spec->catfile($CPAN::Config->{'cpan_home'}, '.lock');
 print "Lockfile: $cpan_lockfile\n" if($opts{'v'});
-if((-r $cpan_lockfile) && open(my $fin, '<', $cpan_lockfile)) {
-	my $pid = <$fin>;
-	close $fin;
-	chomp $pid;
-	if(kill(0, $pid)) {
-		print STDERR "CPAN shell running\n";
-		exit(1);
-	}
-	unlink $cpan_lockfile;
+if(cpan_shell_running($cpan_lockfile)) {
+	print STDERR "CPAN shell running\n";
+	exit(1);
 }
 
 my $lock;
@@ -319,24 +312,27 @@ local $SIG{ALRM} = $SIG{TERM} = $SIG{INT} = $SIG{HUP} = sub {
 };
 
 # Limit resources
-# Note that counter-intuitively these are not inherited through an exec()
+# These are inherited by child processes, including through exec()
 # If you're in a container you should also limit it there, e.g.:
 #	'docker run -m 1g'
 # This doesn't work on Cygwin or Windows
+my $max_memory = 512 * 1024 * 1024;
+# The same as testwrapper's "ulimit -f".  CPAN's Metadata file alone can be
+#	over 40MB
+my $max_file_size = 300000 * 1024;
 if(($^O ne 'cygwin') && ($^O ne 'MSWin32')) {
 	if($Config{'osname'} ne 'solaris') {
 		if(($^O ne 'darwin') && ($^O ne 'openbsd')) {
 			# Can't set the limit on these systems :-(
-			setrlimit(2, 512 * 1024 * 1024, 512 * 1024 * 1024) or
+			setrlimit(2, $max_memory, $max_memory) or
 				warn('Can\'t limit the data size - watch for memory usage');
 		}
 
 		# setrlimit(RLIMIT_RSS, 512 * 1024 * 1024, 64 * 1024 * 1024) or
 			# warn('Can\'t limit the RSS size - watch for memory usage');
-		setrlimit(5, 512 * 1024 * 1024, 64 * 1024 * 1024);
+		setrlimit(5, $max_memory, $max_memory);
 
-		# Big enough for the Metadata file
-		setrlimit(1, 40 * 1024 * 1024, 10 * 1024 * 1024);
+		setrlimit(1, $max_file_size, $max_file_size);
 		# setrlimit(RLIMIT_FSIZE, 40 * 1024 * 1024, 10 * 1024 * 1024) or
 			# warn('Can\'t limit the file size - watch for large temporary files');
 		# 5 minutes is more than enough CPU time
@@ -375,9 +371,6 @@ if($cache_dir = $ENV{'CACHE_DIR'}) {
 	# $cache_dir = File::Spec->catfile(File::Spec->tmpdir(), 'cache', 'http-cache-transparent');
 	$cache_dir = File::Spec->catfile(File::HomeDir->my_home(), '.cache', 'http-cache-transparent');
 }
-if(!-d $cache_dir) {
-	mkdir $cache_dir || die "$cache_dir: $!";
-}
 HTTP::Cache::Transparent::init({
 	BasePath => $cache_dir,
 	Verbose => $opts{'v'} ? 1 : 0,
@@ -410,57 +403,34 @@ if($ARGV[0]) {
 
 	die "Can't retrieve the RECENT file" if(!$recent);
 
-	my $lastdist;
-	my $now = time;
-
-	foreach my $dist(reverse sort split(/\n/, $recent)) {
-		if($dist =~ /^authors\/id\/(.+)/) {
-			$dist = $1;
-		} else {
-			next;
-		}
+	my @recent;
+	foreach my $line(split(/\n/, $recent)) {
+		next unless($line =~ /^authors\/id\/(.+)/);
+		my $dist = $1;
 		next if($dist =~ /\/CHECKSUMS$/i);
-		next if($dist =~ /\.meta$/i);
-		next if($dist =~ /\.readme$/i);
-		next if($dist =~ /\.html$/i);
+		next if($dist =~ /\.(?:meta|readme|html)$/i);
+		push @recent, $dist;
+	}
 
+	my $now = time;
+	my $week = 7 * 24 * 3600;
+
+	# Don't test earlier versions
+	foreach my $dist(@{latest_versions(\@recent)}) {
 		print "Considering $dist\n" if($opts{'v'});
 
-		# Don't test earlier versions
-		if($dist =~ /^([A-Z0-9\-\/]+)[v\-\.]\d+/i) {
-			my $module = $1;
-			if($lastdist) {
-				# Ignore earlier version
-				# print "-$dist\n";
-				next if($module eq $lastdist);
-			}
-			$lastdist = $module;
+		# Skip what this perl has tested within the last week.  A date in the
+		#	future means the clock has changed, so it can't be trusted
+		my $then = $prev_tests->{$^X}->{$dist};
+		if($then && ($then <= $now) && (($now - $then) <= $week)) {
+			print "Already tested $dist\n" if($opts{'v'});
+			next;
 		}
-		# $dist =~ s/\//::/g;
+		delete $prev_tests->{$^X}->{$dist};
 
-		# Don't test versions already tested
-		if(my $then = $prev_tests->{$^X}->{$dist}) {
-			print "now: $now; then: $then\n" if($opts{'v'});
-			if(($now - $then) > 7 * 24 * 3600) {
-				# Prune the tree of old results
-				# Results of distros that are never restested don't get pruned
-				print "Prune $dist from history\n" if($opts{'v'});
-				delete $prev_tests->{$^X}->{$dist};
-			} elsif($then > $now) {
-				print "$dist previous test is in the future - deleting\n" if($opts{'v'});
-				delete $prev_tests->{$^X}->{$dist};
-			} else {
-				# It's a new version
-				unshift @dists, $dist;
-				print "Will test $dist\n" if($opts{'v'});
-				$prev_tests->{$^X}->{$dist} = $now;
-			}
-		} else {
-			# It's a new version
-			unshift @dists, $dist;
-			print "Will test $dist\n" if($opts{'v'});
-			$prev_tests->{$^X}->{$dist} = $now;
-		}
+		# It is recorded as tested only once it has been run
+		push @dists, $dist;
+		print "Will test $dist\n" if($opts{'v'});
 	}
 }
 
@@ -501,16 +471,10 @@ while(1) {
 		}
 	}
 
-	if((-r $cpan_lockfile) && open(my $fin, '<', $cpan_lockfile)) {
-		# CPAN shell has been started since we started
-		my $pid = <$fin>;
-		close $fin;
-		chomp $pid;
-		if(kill(0, $pid)) {
-			print STDERR "CPAN shell running\n";
-			exit(1);
-		}
-		unlink $cpan_lockfile;
+	# A CPAN shell may have been started since we started
+	if(cpan_shell_running($cpan_lockfile)) {
+		print STDERR "CPAN shell running\n";
+		exit(1);
 	}
 
 	if($ppf_is_installed) {
@@ -553,24 +517,41 @@ while(1) {
 	# File::Path::rmtree($build_dir);
 # }
 
+# The names come from the network and end up on a shell command line and in
+#	Perl code
 my $list;
+my @tested;
 foreach my $dist(@dists) {
 	next if($dist =~ /\/perl-?[56][\.\/]/i);
+	if(!is_safe_name($dist)) {
+		print STDERR "Ignoring unsafe distribution name: $dist\n";
+		next;
+	}
 	if($list) {
 		$list .= ',';
 	}
 	$list .= "\"\\\"$dist\\\"\"";
+	push @tested, $dist;
 	print "$dist\n";
 }
 # print join("\n", @dists), "\n";
-$list = "$Bin/testwrapper $list";
-if($opts{'i'}) {
+# The shell creates this file only if testwrapper succeeds, so that a batch
+#	which times out or can't start is tried again next time
+my $done_dir = File::Temp->newdir(DIR => $tmpdir);
+my $done = File::Spec->catfile("$done_dir", 'done');
+my $mark_done = "&& : > '$done'";
+
+# Everything may have been filtered out above
+$list = "$Bin/testwrapper $list" if($list);
+if(!$list) {
+	print "Nothing to smoke\n" if($opts{'v'});
+} elsif($opts{'i'}) {
 	# system("perl -MCPAN -e 'CPAN::Shell->test($list)'");
 	if($opts{'v'}) {
 		my $shell = $ENV{'SHELL'} || $CPAN::Config->{'shell'} || 'bash';
-		system("$shell -x $list");
+		system("$shell -x $list $mark_done");
 	} else {
-		system($list);
+		system("$list $mark_done");
 	}
 } else {
 	if($opts{'v'}) {
@@ -591,12 +572,12 @@ if($opts{'i'}) {
 			open(STDERR, '>>', "$logfile.err");
 		}
 		print "$list" if($opts{'v'});
-		timed_system(3000, $list);
+		timed_system(3000, "$list $mark_done");
 	} elsif($opts{'d'}) {
-		timed_system(3000, "$list < /dev/null");
+		timed_system(3000, "$list < /dev/null $mark_done");
 	} else {
 		# timed_system(3000, "perl -MCPAN -e 'CPAN::Shell->test($list)' >> $logfile.out 2>> $logfile.err < /dev/null");
-		timed_system(3000, "$list >> $logfile.out 2>> $logfile.err < /dev/null");
+		timed_system(3000, "$list >> $logfile.out 2>> $logfile.err < /dev/null $mark_done");
 	}
 }
 
@@ -605,10 +586,17 @@ kill 'CONT', $child if($child);
 kill 'CONT', (getpgrp() * -1);
 kill 'CONT', 0;
 
+if(-e $done) {
+	my $finished = time;
+	foreach my $dist(@tested) {
+		$prev_tests->{$^X}->{$dist} = $finished;
+	}
+}
+
 unlink $json_file if(-e $json_file);
 
 if(open(my $fout, '>', $json_file)) {
-	$prev_tests //= {};
+	$prev_tests ||= {};	# Not //=, which Perl 5.8 can't compile
 	print $fout JSON::MaybeXS->new()->allow_nonref()->encode($prev_tests);
 	close $fout;
 }
@@ -626,6 +614,28 @@ if($ppf_is_installed) {
 } else {
 	close $lock if(defined($lock));
 	unlink($lockfile) if(-e $lockfile);
+}
+
+# Purpose: see whether a CPAN shell owns CPAN's lock, removing a stale lock
+# Entry: the path of CPAN's .lock file, which need not exist
+# Exit: true if a live process holds the lock, otherwise false
+# Side effects: deletes a lock file that no live process owns
+sub cpan_shell_running {
+	my $lockfile = shift;
+	my $running = 0;
+
+	if((-r $lockfile) && open(my $fin, '<', $lockfile)) {
+		my $pid = <$fin>;
+		close $fin;
+		# Don't pass an empty or garbled PID to kill(): it becomes 0, which
+		#	signals our own process group and so always looks alive
+		if(defined($pid) && ($pid =~ /^\s*([1-9]\d*)\s*$/) && kill(0, $1)) {
+			$running = 1;
+		} else {
+			unlink $lockfile;
+		}
+	}
+	return $running;
 }
 
 # http://www.perlmonks.org/?node_id=324176
@@ -799,15 +809,32 @@ sub clean {
 	}
 }
 
-# https://perldoc.perl.org/constant
-sub declared ($) {
-	use constant 1.01;	# don't omit this!
-
-	my $name = shift;
-	$name =~ s/^::/main::/;
-	my $pkg = caller;
-	my $full_name = $name =~ /::/ ? $name : "${pkg}::$name";
-	$constant::declared{$full_name};
-}
-
 1;
+
+__END__
+
+=head1 NAME
+
+smoker - run a Perl smoker on the latest CPAN uploads with the current Perl
+
+=head1 SYNOPSIS
+
+smoker [-dfiv] [minutes]
+
+=head1 LIMITATIONS
+
+=over 4
+
+=item * A batch is recorded as tested only if all of it finishes, so one
+distribution that always times out causes its whole batch to be tried again on
+each run, for as long as it is in the RECENT file.
+
+=item * Entries in F<~/.cpan_smoker.rc> for distributions that are no longer in
+the RECENT file are never removed.
+
+=item * Names containing anything other than ASCII letters, digits and
+C<_ . + ~ / -> are not tested.
+
+=back
+
+=cut

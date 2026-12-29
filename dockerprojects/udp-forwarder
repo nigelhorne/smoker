@@ -33,7 +33,8 @@ sub get_dists {
 
 		$sin->recv($line, 256);
 
-		syslog('debug', $line);
+		# The line comes from the network, so it mustn't be used as the format
+		syslog('debug', '%s', $line);
 
 		last if($line eq "\n");
 
