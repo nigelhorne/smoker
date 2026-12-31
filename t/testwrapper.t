@@ -50,6 +50,19 @@ sub run_wrapper {
 		'the names reach the test command');
 }
 
+# smoker's time limit must stop the tests
+{
+	my $box = sandbox();
+
+	spew("$box->{'bin'}/perl", "#!/bin/sh\nsleep 20\n");
+	spew("$box->{'bin'}/logger", "#!/bin/sh\nexit 0\n");
+	chmod 0755, "$box->{'bin'}/perl", "$box->{'bin'}/logger";
+	local $box->{'env'}{'TESTWRAPPER_TIMEOUT'} = '1s';
+	my $started = time;
+	is(run_wrapper($box, '"A/AB/ABC/Foo-1.0.tar.gz"'), 124, 'timed out');
+	cmp_ok(time - $started, '<', 15, 'the tests were stopped');
+}
+
 is(wrapper(0, 0), 0, 'success');
 isnt(wrapper(1, 0), 0, 'failure');
 is(wrapper(0, 1), 75, 'already running is not success');

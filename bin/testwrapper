@@ -77,6 +77,16 @@ fi
 # Ensure the script exits on error and trap INT, TERM, EXIT, and ALRM signals
 trap "cd && rm -fr ${NEWTMPDIR}; exit" INT TERM EXIT ALRM
 
+# smoker sets TESTWRAPPER_TIMEOUT to limit how long a perl may spend testing.
+#	Such a limit must stop the tests' own processes too, which --foreground
+#	doesn't do
+typeset -r TIMEOUT=${TESTWRAPPER_TIMEOUT:-45m}
+if [[ -n "$TESTWRAPPER_TIMEOUT" ]]; then
+	typeset -r FOREGROUND=
+else
+	typeset -r FOREGROUND=--foreground
+fi
+
 # Run tests with a timeout if available
 # FIXME:  should all be done within one flock call
 
@@ -84,11 +94,11 @@ if [[ -x /usr/bin/timeout ]]; then
 	# Since this is the last level of the call chain
 	#	smokerdaemon or /usr/bin/timeout->smoker->testwrapper
 	#	this should timeout first
-	TMPDIR=$NEWTMPDIR $FLOCK timeout --foreground -k 1m 45m \
+	TMPDIR=$NEWTMPDIR $FLOCK timeout $FOREGROUND -k 1m $TIMEOUT \
 		perl -MCPAN -e "CPAN::Shell->test($*)"
 elif [[ -x /usr/local/bin/gtimeout ]]; then
 	# OpenBSD - coreutils package
-	TMPDIR=$NEWTMPDIR $FLOCK /usr/local/bin/gtimeout --foreground -k 1m 45m \
+	TMPDIR=$NEWTMPDIR $FLOCK /usr/local/bin/gtimeout $FOREGROUND -k 1m $TIMEOUT \
 		perl -MCPAN -e "CPAN::Shell->test($*)"
 else
 	# Run without timeout

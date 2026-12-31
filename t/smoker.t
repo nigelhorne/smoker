@@ -168,6 +168,79 @@ subtest 'only the newest release is tested' => sub {
 	unlike($log, qr/Foo-1\.2\.9/, 'older one dropped');
 };
 
+# Twelve distributions, which make three groups
+my @many = map { "A/AB/ABC/Dist$_-1.0.tar.gz" } ('A' .. 'L');
+
+# Run smoker for real against a testwrapper made of the given shell commands.
+# Each call is logged with its time limit
+sub smoke_groups {
+	my($box, $script, @args) = @_;
+
+	copy_repo($box, "echo \"group \${TESTWRAPPER_TIMEOUT:-none} \$*\" >> \"\$STUB_LOG\"\n$script");
+	$box->{'env'}{'STUB_RECENT'} = recent(@many);
+	$box->{'env'}{'STUB_RUN'} = 1;
+	unlink($box->{'log'});
+	my(undef, $output, $log) = run_script($box, 'smoker', ['-f', '-d', @args]);
+	return ($output, [$log =~ /^group (.+)$/mg]);
+}
+
+subtest 'testing is in groups, each recorded as it finishes' => sub {
+	my $box = sandbox();
+	# The group holding DistF fails
+	my($output, $groups) = smoke_groups($box, 'case "$*" in *DistF-*) exit 1;; esac');
+
+	is(scalar(@{$groups}), 3, 'three groups') or diag($output);
+	is_deeply([map { scalar(() = /\.tar\.gz/g) } @{$groups}], [5, 5, 2], 'group sizes');
+	like($groups->[0], qr/^none /, 'no time limit by default');
+	is_deeply([sort keys %{history($box)}], [sort @many[0 .. 4, 10, 11]], 'only the good groups recorded');
+
+	($output, $groups) = smoke_groups($box, 'exit 0');
+	is(scalar(@{$groups}), 1, 'only the failed group is tried again') or diag($output);
+	is(scalar(keys %{history($box)}), scalar(@many), 'all recorded');
+};
+
+subtest 'a group which failed goes to the back of the queue' => sub {
+	my $box = sandbox();
+
+	smoke_groups($box, 'case "$*" in *DistA-*) exit 1;; esac');
+	my $json = JSON::PP->new();
+	my $saved = $json->decode(slurp(history_file($box)));
+	delete $saved->{$Config{'perlpath'}};
+	spew(history_file($box), $json->encode($saved));
+
+	my($output, $groups) = smoke_groups($box, 'exit 0');
+	like($groups->[0], qr/DistF-/, 'untried first') or diag($output);
+	like("@{$groups}", qr/DistL-.*DistA-.*DistE-[^-]*$/, 'failed last');
+};
+
+subtest 'testing stops if testwrapper is already running' => sub {
+	my $box = sandbox();
+	my($output, $groups) = smoke_groups($box, 'exit 75');
+
+	is(scalar(@{$groups}), 1, 'one attempt') or diag($output);
+	is_deeply(history($box), {}, 'nothing recorded');
+};
+
+subtest '-t limits the time spent testing' => sub {
+	my $box = sandbox();
+	my($output, $groups) = smoke_groups($box, 'sleep 2', '-t', 3);
+
+	is(scalar(@{$groups}), 2, 'no group started after the limit') or diag($output);
+	like($groups->[0], qr/^[23]s /, 'testwrapper told how long it has');
+	like($groups->[1], qr/^1s /, 'and what is left');
+};
+
+subtest '-t must be a number of seconds' => sub {
+	foreach my $value('soon', '0', '5m') {
+		my $box = sandbox();
+		$box->{'env'}{'STUB_RECENT'} = recent($good);
+		my($status, $output, $log) = smoke($box, '-t', $value);
+
+		isnt($status, 0, "'$value' refused") or diag($output);
+		unlike($log, qr/^run: /m, 'nothing run');
+	}
+};
+
 subtest 'resource limits can be applied' => sub {
 	my $box = sandbox();
 	$box->{'env'}{'STUB_RECENT'} = recent($good);

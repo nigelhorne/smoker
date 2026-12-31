@@ -18,6 +18,7 @@
 # -v: verbose (logs more of what's going on)
 # -d: debug (logs go to the console instead of /tmp/smoker.out and /tmp/smoker.err
 # -f: force running the smoker
+# -t seconds: stop testing after this long
 
 # TODO:  $HOME/.cpan_smoker.rc doesn't get pruned.  Should remove entries older
 #	than a week, for example
@@ -172,7 +173,10 @@ if($mode eq 'cmd') {
 # Parse the options before looking at @ARGV, so that "smoker -v" doesn't think
 #	it has been given a number of minutes
 my %opts;
-getopts('dfiv', \%opts);
+getopts('dfivt:', \%opts);
+if(defined($opts{'t'}) && ($opts{'t'} !~ /^[1-9]\d*$/)) {
+	die "Usage: $0 [-dfiv] [-t seconds] [minutes]\n";
+}
 
 # Only load HTTPS support if it's needed
 my @urllist = @{$CPAN::Config->{'urllist'}};
@@ -522,49 +526,36 @@ while(1) {
 
 # The names come from the network and end up on a shell command line and in
 #	Perl code
-my $list;
-my @tested;
+my @queue;
 foreach my $dist(@dists) {
 	next if($dist =~ /\/perl-?[56][\.\/]/i);
 	if(!is_safe_name($dist)) {
 		print STDERR "Ignoring unsafe distribution name: $dist\n";
 		next;
 	}
-	if($list) {
-		$list .= ',';
-	}
-	$list .= "\"\\\"$dist\\\"\"";
-	push @tested, $dist;
-	print "$dist\n";
+	push @queue, $dist;
 }
-# print join("\n", @dists), "\n";
-# The shell creates this file only if testwrapper succeeds, so that a batch
-#	which times out or can't start is tried again next time
-my $done_dir = File::Temp->newdir(DIR => $tmpdir);
-my $done = File::Spec->catfile("$done_dir", 'done');
-my $mark_done = "&& : > '$done'";
 
-# Everything may have been filtered out above
-$list = "$Bin/testwrapper $list" if($list);
-if(!$list) {
-	print "Nothing to smoke\n" if($opts{'v'});
-} elsif($opts{'i'}) {
-	# system("perl -MCPAN -e 'CPAN::Shell->test($list)'");
-	if($opts{'v'}) {
-		my $shell = $ENV{'SHELL'} || $CPAN::Config->{'shell'} || 'bash';
-		system("$shell -x $list $mark_done");
-	} else {
-		system("$list $mark_done");
-	}
-} else {
+# What didn't finish last time goes to the back of the queue, so that it can't
+#	stop everything else from being tested.  sort keeps the rest in order
+my $attempted = ($prev_tests->{'attempted'}->{$this_perl} ||= {});
+@queue = sort { ($attempted->{$a} || 0) <=> ($attempted->{$b} || 0) } @queue;
+
+# The shell writes testwrapper's exit status here
+my $status_dir = File::Temp->newdir(DIR => $tmpdir);
+my $status_file = File::Spec->catfile("$status_dir", 'status');
+
+# Test a few at a time, so that what finishes is remembered even if the rest
+#	doesn't
+my $group_size = 5;
+my $finish_by = $opts{'t'} ? (time + $opts{'t'}) : undef;
+
+print "Nothing to smoke\n" if($opts{'v'} && !@queue);
+if(@queue && !$opts{'i'}) {
 	if($opts{'v'}) {
 		require Data::Dumper;
 		Data::Dumper->import();
 	}
-
-	# Since this is the second level of the call chain
-	#	smokerdaemon or /usr/bin/timeout->smoker->testwrapper
-	#	this should timeout second
 	if($mode eq 'govern') {
 		close(STDIN);
 		open(STDIN, '<', '/dev/null');
@@ -574,14 +565,39 @@ if(!$list) {
 			close(STDERR);
 			open(STDERR, '>>', "$logfile.err");
 		}
-		print "$list" if($opts{'v'});
-		timed_system(3000, "$list $mark_done");
-	} elsif($opts{'d'}) {
-		timed_system(3000, "$list < /dev/null $mark_done");
-	} else {
-		# timed_system(3000, "perl -MCPAN -e 'CPAN::Shell->test($list)' >> $logfile.out 2>> $logfile.err < /dev/null");
-		timed_system(3000, "$list >> $logfile.out 2>> $logfile.err < /dev/null $mark_done");
 	}
+}
+
+while(@queue) {
+	my $time_left;
+	if($finish_by) {
+		$time_left = $finish_by - time;
+		if($time_left <= 0) {
+			print 'Time limit reached, ', scalar(@queue), " distributions left\n" if($opts{'v'});
+			last;
+		}
+	}
+
+	my @group = splice(@queue, 0, $group_size);
+	foreach my $dist(@group) {
+		print "$dist\n";
+	}
+	my $status = test_group(\@group, $time_left);
+
+	# Another testwrapper is running, so nothing was tried
+	last if(defined($status) && ($status == 75));
+
+	my $now = time;
+	foreach my $dist(@group) {
+		if(defined($status) && ($status == 0)) {
+			$prev_tests->{$this_perl}->{$dist} = $now;
+			delete $attempted->{$dist};
+		} else {
+			$attempted->{$dist} = $now;
+		}
+	}
+	# Save now: cron may kill us before the next group is done
+	save_history();
 }
 
 # kill '-CONT', getpgrp();	# Fails with no such signal
@@ -589,20 +605,7 @@ kill 'CONT', $child if($child);
 kill 'CONT', (getpgrp() * -1);
 kill 'CONT', 0;
 
-if(-e $done) {
-	my $finished = time;
-	foreach my $dist(@tested) {
-		$prev_tests->{$this_perl}->{$dist} = $finished;
-	}
-}
-
-unlink $json_file if(-e $json_file);
-
-if(open(my $fout, '>', $json_file)) {
-	$prev_tests ||= {};	# Not //=, which Perl 5.8 can't compile
-	print $fout JSON::MaybeXS->new()->allow_nonref()->encode($prev_tests);
-	close $fout;
-}
+save_history();
 
 kill 'TERM', $child if($child);
 
@@ -639,6 +642,84 @@ sub cpan_shell_running {
 		}
 	}
 	return $running;
+}
+
+# Purpose: run testwrapper on a group of distributions
+# Entry: an arrayref of names which have passed is_safe_name, and the seconds
+#	left to test them in, or undef for no limit
+# Exit: testwrapper's exit status, or undef if it never gave one
+# Side effects: runs the tests, writing to the logs
+sub test_group {
+	my($group, $time_left) = @_;
+
+	my $list = "$Bin/testwrapper " . join(',', map { "\"\\\"$_\\\"\"" } @{$group});
+	my $record_status = "; echo \$? > '$status_file'";
+	my $timeout = 3000;
+
+	unlink $status_file;
+	# testwrapper enforces the limit.  Don't interrupt someone using -i
+	local $ENV{'TESTWRAPPER_TIMEOUT'} = $ENV{'TESTWRAPPER_TIMEOUT'};
+	if(defined($time_left) && !$opts{'i'}) {
+		$ENV{'TESTWRAPPER_TIMEOUT'} = "${time_left}s";
+		# A backstop, allowing testwrapper to kill the tests and tidy up
+		$timeout = $time_left + 120 if($time_left + 120 < $timeout);
+	}
+
+	if($opts{'i'}) {
+		# system("perl -MCPAN -e 'CPAN::Shell->test($list)'");
+		if($opts{'v'}) {
+			my $shell = $ENV{'SHELL'} || $CPAN::Config->{'shell'} || 'bash';
+			system("$shell -x $list $record_status");
+		} else {
+			system("$list $record_status");
+		}
+	} elsif($mode eq 'govern') {
+		# Since this is the second level of the call chain
+		#	smokerdaemon or /usr/bin/timeout->smoker->testwrapper
+		#	this should timeout second
+		print "$list" if($opts{'v'});
+		timed_system($timeout, "$list $record_status");
+	} elsif($opts{'d'}) {
+		timed_system($timeout, "$list < /dev/null $record_status");
+	} else {
+		# timed_system(3000, "perl -MCPAN -e 'CPAN::Shell->test($list)' >> $logfile.out 2>> $logfile.err < /dev/null");
+		timed_system($timeout, "$list >> $logfile.out 2>> $logfile.err < /dev/null $record_status");
+	}
+
+	my $status;
+	if(open(my $fin, '<', $status_file)) {
+		my $line = <$fin>;
+		close $fin;
+		if(defined($line) && ($line =~ /^(\d+)/)) {
+			$status = $1;
+		}
+	}
+	return $status;
+}
+
+# Purpose: write what has been tested to ~/.cpan_smoker.rc
+# Entry: $prev_tests may be undefined
+# Exit: nothing
+# Side effects: replaces the history file, forgetting old failed attempts
+sub save_history {
+	$prev_tests ||= {};	# Not //=, which Perl 5.8 can't compile
+
+	my $week_ago = time - (7 * 24 * 3600);
+	my $failed = $prev_tests->{'attempted'}->{$this_perl};
+	foreach my $dist(keys %{$failed || {}}) {
+		delete $failed->{$dist} if($failed->{$dist} < $week_ago);
+	}
+
+	# Rename into place, so that being killed can't leave half a file
+	my $new_file = "$json_file.$$";
+	if(open(my $fout, '>', $new_file)) {
+		print $fout JSON::MaybeXS->new()->allow_nonref()->encode($prev_tests);
+		if(close $fout) {
+			rename($new_file, $json_file) or warn "$json_file: $!";
+		} else {
+			unlink $new_file;
+		}
+	}
 }
 
 # http://www.perlmonks.org/?node_id=324176
@@ -697,7 +778,10 @@ sub timed_system {
 		return Proc::Govern::govern_process(%args);
 	}
 
-	if(!defined($ENV{'TMPDIR'})) {
+	# Put TMPDIR back afterwards: the directory made below is removed, and
+	#	the next group needs somewhere which still exists
+	local $ENV{'TMPDIR'} = $ENV{'TMPDIR'};
+	if(!$ENV{'TMPDIR'}) {
 		$ENV{'TMPDIR'} = ($^O eq 'MSWin32') ? 'c:\temp' : '/tmp';
 	}
 	# On Solaris newdir() doesn't seem to use $TMPDIR
@@ -822,15 +906,28 @@ smoker - run a Perl smoker on the latest CPAN uploads with the current Perl
 
 =head1 SYNOPSIS
 
-smoker [-dfiv] [minutes]
+smoker [-dfiv] [-t seconds] [minutes]
+
+=head1 DESCRIPTION
+
+Distributions are tested in groups of five, and each group is recorded in
+F<~/.cpan_smoker.rc> when it finishes.  A group which fails or times out is
+tried again on a later run, after everything else.
+
+B<-t> stops testing after the given number of seconds.  No new group is
+started after that, and F<testwrapper> is told to stop the current one (where a
+C<timeout> command is installed).  The time taken to start up is not counted,
+and B<-t> does not interrupt a group started with B<-i>.  Each perl run by
+F<perlbrew exec> gets its own limit.
 
 =head1 LIMITATIONS
 
 =over 4
 
-=item * A batch is recorded as tested only if all of it finishes, so one
-distribution that always times out causes its whole batch to be tried again on
-each run, for as long as it is in the RECENT file.
+=item * A group is recorded as tested only if all of it finishes, so the
+distributions grouped with one which always times out are never recorded.
+
+=item * With a short B<-t>, a slow distribution may never finish.
 
 =item * Entries in F<~/.cpan_smoker.rc> for distributions that are no longer in
 the RECENT file are never removed.

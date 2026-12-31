@@ -80,7 +80,7 @@ CONFIG
 }
 
 # Copy the programs into the sandbox, with a testwrapper that only exits with
-# the given status
+# the given status, or runs the given shell commands
 sub copy_repo {
 	my($box, $status) = @_;
 	my $copy = File::Spec->catdir("$box->{'dir'}", 'repo');
@@ -90,7 +90,7 @@ sub copy_repo {
 		mkpath($dir);
 		copy("$root/$file", "$copy/$file") or die "$file: $!";
 	}
-	spew("$copy/bin/testwrapper", "#!/bin/sh\nexit $status\n");
+	spew("$copy/bin/testwrapper", "#!/bin/sh\n" . (($status =~ /^\d+$/) ? "exit $status" : $status) . "\n");
 	chmod 0755, "$copy/bin/testwrapper";
 	$box->{'root'} = $copy;
 }
