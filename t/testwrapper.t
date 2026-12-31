@@ -24,12 +24,30 @@ sub wrapper {
 	# A lock held by this test, which is certainly alive
 	spew("$box->{'tmp'}/testwrapper.pid", "$$\n") if($locked);
 
+	return run_wrapper($box, '"A/AB/ABC/Foo-1.0.tar.gz"');
+}
+
+# Run testwrapper in the sandbox, returning its exit status
+sub run_wrapper {
+	my($box, $list) = @_;
+
 	local %ENV = (%ENV, %{$box->{'env'}}, PERLBREW_PERL => 'perl-test', XDG_RUNTIME_DIR => $box->{'tmp'});
 	# Outside a container testwrapper limits an unlimited machine to 256
 	#	processes, which a desktop may already exceed
 	system('bash', '-c', 'ulimit -m 1048576; exec bash "$@"', 'bash',
-		"$FindBin::Bin/../bin/testwrapper", '"A/AB/ABC/Foo-1.0.tar.gz"');
+		"$FindBin::Bin/../bin/testwrapper", $list);
 	return $? >> 8;
+}
+
+# An empty list tests nothing yet exits successfully, so check what perl is given
+{
+	my $box = sandbox();
+
+	spew("$box->{'bin'}/perl", "#!/bin/sh\necho \"\$3\" >> \"$box->{'log'}\"\n");
+	chmod 0755, "$box->{'bin'}/perl";
+	run_wrapper($box, '"A/AB/ABC/Foo-1.0.tar.gz","A/AB/ABC/Bar-2.0.tar.gz"');
+	like(slurp($box->{'log'}), qr/^CPAN::Shell->test\("A\/AB\/ABC\/Foo-1\.0\.tar\.gz","A\/AB\/ABC\/Bar-2\.0\.tar\.gz"\)$/m,
+		'the names reach the test command');
 }
 
 is(wrapper(0, 0), 0, 'success');
