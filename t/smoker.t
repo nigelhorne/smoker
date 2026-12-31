@@ -5,6 +5,7 @@ use warnings;
 
 use FindBin;
 use lib "$FindBin::Bin/lib";
+use Config;
 use File::Spec;
 use JSON::PP;
 use Test::More;
@@ -107,7 +108,7 @@ sub history {
 	my $box = shift;
 	my $text = slurp(history_file($box)) || '{}';
 
-	return JSON::PP->new()->decode($text)->{$^X} || {};
+	return JSON::PP->new()->decode($text)->{$Config{'perlpath'}} || {};
 }
 
 # Run a batch for real against a testwrapper exiting with the given status
@@ -139,12 +140,23 @@ subtest 'what was tested in the last week is skipped' => sub {
 		my($when, $then, $tested) = @{$case};
 		my $box = sandbox();
 
-		spew(history_file($box), JSON::PP->new()->encode({ $^X => { $good => $then } }));
+		spew(history_file($box), JSON::PP->new()->encode({ $Config{'perlpath'} => { $good => $then } }));
 		$box->{'env'}{'STUB_RECENT'} = recent($good);
 		my($status, $output, $log) = smoke($box);
 
 		is(($log =~ /^run: .*Good/m) ? 1 : 0, $tested, "tested $when") or diag($output);
 	}
+};
+
+# $^X can be a bare "perl", which all perlbrew installations would share
+subtest 'another perl\'s history does not stop this one testing' => sub {
+	my $box = sandbox();
+
+	spew(history_file($box), JSON::PP->new()->encode({ perl => { $good => time - 60 } }));
+	$box->{'env'}{'STUB_RECENT'} = recent($good);
+	my($status, $output, $log) = smoke($box);
+
+	like($log, qr/^run: .*Good/m, 'tested') or diag($output);
 };
 
 subtest 'only the newest release is tested' => sub {

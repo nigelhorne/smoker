@@ -360,6 +360,9 @@ if(defined($number_of_cpus) && ($number_of_cpus > 1)) {
 
 my @dists;
 my $prev_tests;
+# Each perl keeps its own history.  $^X won't do: on Solaris it can be just
+#	"perl", which every perlbrew installation would share
+my $this_perl = $Config{'perlpath'};
 
 my $json_file = File::Spec->catfile($homedir, '.cpan_smoker.rc');
 print "Checking $json_file\n" if($opts{'v'});
@@ -421,12 +424,12 @@ if($ARGV[0]) {
 
 		# Skip what this perl has tested within the last week.  A date in the
 		#	future means the clock has changed, so it can't be trusted
-		my $then = $prev_tests->{$^X}->{$dist};
+		my $then = $prev_tests->{$this_perl}->{$dist};
 		if($then && ($then <= $now) && (($now - $then) <= $week)) {
 			print "Already tested $dist\n" if($opts{'v'});
 			next;
 		}
-		delete $prev_tests->{$^X}->{$dist};
+		delete $prev_tests->{$this_perl}->{$dist};
 
 		# It is recorded as tested only once it has been run
 		push @dists, $dist;
@@ -589,7 +592,7 @@ kill 'CONT', 0;
 if(-e $done) {
 	my $finished = time;
 	foreach my $dist(@tested) {
-		$prev_tests->{$^X}->{$dist} = $finished;
+		$prev_tests->{$this_perl}->{$dist} = $finished;
 	}
 }
 
