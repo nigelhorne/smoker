@@ -87,6 +87,22 @@ else
 	typeset -r FOREGROUND=--foreground
 fi
 
+# Test one name at a time, noting each in $TESTWRAPPER_DONE as CPAN finishes with
+#	it.  The exit status can't say what was tested: after an interrupt CPAN
+#	sets $CPAN::Signal, does nothing more and still exits successfully
+typeset -r TEST_NAMES='
+	my $done = delete $ENV{TESTWRAPPER_DONE};
+	for my $name(@names) {
+		CPAN::Shell->test($name);
+		last if $CPAN::Signal;
+		if($done) {
+			open(my $fh, q(>>), $done) or die "$done: $!";
+			print $fh "$name\n";
+			close $fh;
+		}
+	}
+'
+
 # Run tests with a timeout if available
 # FIXME:  should all be done within one flock call
 
@@ -95,14 +111,14 @@ if [[ -x /usr/bin/timeout ]]; then
 	#	smokerdaemon or /usr/bin/timeout->smoker->testwrapper
 	#	this should timeout first
 	TMPDIR=$NEWTMPDIR $FLOCK timeout $FOREGROUND -k 1m $TIMEOUT \
-		perl -MCPAN -e "CPAN::Shell->test($*)"
+		perl -MCPAN -e "my @names = ($*); $TEST_NAMES"
 elif [[ -x /usr/local/bin/gtimeout ]]; then
 	# OpenBSD - coreutils package
 	TMPDIR=$NEWTMPDIR $FLOCK /usr/local/bin/gtimeout $FOREGROUND -k 1m $TIMEOUT \
-		perl -MCPAN -e "CPAN::Shell->test($*)"
+		perl -MCPAN -e "my @names = ($*); $TEST_NAMES"
 else
 	# Run without timeout
-	TMPDIR=$NEWTMPDIR $FLOCK perl -MCPAN -e "CPAN::Shell->test($*)"
+	TMPDIR=$NEWTMPDIR $FLOCK perl -MCPAN -e "my @names = ($*); $TEST_NAMES"
 fi
 
 # Clean up after tests

@@ -541,9 +541,11 @@ foreach my $dist(@dists) {
 my $attempted = ($prev_tests->{'attempted'}->{$this_perl} ||= {});
 @queue = sort { ($attempted->{$a} || 0) <=> ($attempted->{$b} || 0) } @queue;
 
-# The shell writes testwrapper's exit status here
+# The shell writes testwrapper's exit status to one file, and testwrapper notes
+#	in the other each distribution that CPAN has finished with
 my $status_dir = File::Temp->newdir(DIR => $tmpdir);
 my $status_file = File::Spec->catfile("$status_dir", 'status');
+my $done_file = File::Spec->catfile("$status_dir", 'done');
 
 # Test a few at a time, so that what finishes is remembered even if the rest
 #	doesn't
@@ -582,20 +584,24 @@ while(@queue) {
 	foreach my $dist(@group) {
 		print "$dist\n";
 	}
-	my $status = test_group(\@group, $time_left);
+	my($status, $done) = test_group(\@group, $time_left);
 
 	# Another testwrapper is running, so nothing was tried
 	last if(defined($status) && ($status == 75));
 
 	my $now = time;
+	my @unfinished;
 	foreach my $dist(@group) {
-		if(defined($status) && ($status == 0)) {
+		if($done->{$dist}) {
 			$prev_tests->{$this_perl}->{$dist} = $now;
 			delete $attempted->{$dist};
 		} else {
-			$attempted->{$dist} = $now;
+			push @unfinished, $dist;
 		}
 	}
+	# Testing is in order, so the first one not finished is what stopped the
+	#	group.  Only that one goes to the back of the queue
+	$attempted->{$unfinished[0]} = $now if(@unfinished);
 	# Save now: cron may kill us before the next group is done
 	save_history();
 }
@@ -647,7 +653,8 @@ sub cpan_shell_running {
 # Purpose: run testwrapper on a group of distributions
 # Entry: an arrayref of names which have passed is_safe_name, and the seconds
 #	left to test them in, or undef for no limit
-# Exit: testwrapper's exit status, or undef if it never gave one
+# Exit: testwrapper's exit status, or undef if it never gave one, and a hashref
+#	whose keys are the distributions which CPAN finished with
 # Side effects: runs the tests, writing to the logs
 sub test_group {
 	my($group, $time_left) = @_;
@@ -656,7 +663,8 @@ sub test_group {
 	my $record_status = "; echo \$? > '$status_file'";
 	my $timeout = 3000;
 
-	unlink $status_file;
+	unlink $status_file, $done_file;
+	local $ENV{'TESTWRAPPER_DONE'} = $done_file;
 	# testwrapper enforces the limit.  Don't interrupt someone using -i
 	local $ENV{'TESTWRAPPER_TIMEOUT'} = $ENV{'TESTWRAPPER_TIMEOUT'};
 	if(defined($time_left) && !$opts{'i'}) {
@@ -694,7 +702,16 @@ sub test_group {
 			$status = $1;
 		}
 	}
-	return $status;
+
+	my %done;
+	if(open(my $fin, '<', $done_file)) {
+		while(my $name = <$fin>) {
+			chomp $name;
+			$done{$name} = 1;
+		}
+		close $fin;
+	}
+	return ($status, \%done);
 }
 
 # Purpose: write what has been tested to ~/.cpan_smoker.rc
@@ -910,9 +927,11 @@ smoker [-dfiv] [-t seconds] [minutes]
 
 =head1 DESCRIPTION
 
-Distributions are tested in groups of five, and each group is recorded in
-F<~/.cpan_smoker.rc> when it finishes.  A group which fails or times out is
-tried again on a later run, after everything else.
+Distributions are tested in groups of five.  After each group, those which
+CPAN finished with, whether they passed or failed, are recorded in
+F<~/.cpan_smoker.rc>, even if the group as a whole failed or timed out.  The
+first one not finished is tried again after everything else, and those after it
+are tried on a later run.
 
 B<-t> stops testing after the given number of seconds.  No new group is
 started after that, and F<testwrapper> is told to stop the current one (where a
@@ -924,8 +943,8 @@ F<perlbrew exec> gets its own limit.
 
 =over 4
 
-=item * A group is recorded as tested only if all of it finishes, so the
-distributions grouped with one which always times out are never recorded.
+=item * A distribution which CPAN gave up on without being interrupted, for
+example because it could not be downloaded, counts as finished.
 
 =item * With a short B<-t>, a slow distribution may never finish.
 

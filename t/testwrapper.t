@@ -39,15 +39,50 @@ sub run_wrapper {
 	return $? >> 8;
 }
 
-# An empty list tests nothing yet exits successfully, so check what perl is given
-{
+# Run the real test code with a stand-in CPAN, which is interrupted by a name
+# containing Stop.  Returns the exit status, what was asked for and what was
+# noted as finished
+sub test_names {
+	my @names = @_;
 	my $box = sandbox();
+	my $done = "$box->{'tmp'}/done";
 
-	spew("$box->{'bin'}/perl", "#!/bin/sh\necho \"\$3\" >> \"$box->{'log'}\"\n");
+	spew("$box->{'bin'}/CPAN.pm", <<'CPAN');
+package CPAN::Shell;
+sub test {
+	my(undef, $name) = @_;
+	open(my $log, '>>', $ENV{'STUB_LOG'}) or die;
+	print $log "test $name\n";
+	$CPAN::Signal = 1 if($name =~ /Stop/);
+}
+sub clean {}
+1;
+CPAN
+	spew("$box->{'bin'}/perl", "#!/bin/sh\nexec '$^X' -I'$box->{'bin'}' \"\$@\"\n");
 	chmod 0755, "$box->{'bin'}/perl";
-	run_wrapper($box, '"A/AB/ABC/Foo-1.0.tar.gz","A/AB/ABC/Bar-2.0.tar.gz"');
-	like(slurp($box->{'log'}), qr/^CPAN::Shell->test\("A\/AB\/ABC\/Foo-1\.0\.tar\.gz","A\/AB\/ABC\/Bar-2\.0\.tar\.gz"\)$/m,
-		'the names reach the test command');
+	local $box->{'env'}{'TESTWRAPPER_DONE'} = $done;
+	my $status = run_wrapper($box, join(',', map { "\"$_\"" } @names));
+
+	return ($status, [slurp($box->{'log'}) =~ /^test (.+)$/mg], [split(/\n/, slurp($done))]);
+}
+
+# An empty list tests nothing yet exits successfully, so check what is tested
+{
+	my @names = ('A/AB/ABC/Foo-1.0.tar.gz', 'A/AB/ABC/Bar-2.0.tar.gz');
+	my($status, $asked, $done) = test_names(@names);
+
+	is($status, 0, 'success');
+	is_deeply($asked, \@names, 'each name is tested');
+	is_deeply($done, \@names, 'and noted as finished');
+}
+
+{
+	my @names = ('A/AB/ABC/Foo-1.0.tar.gz', 'A/AB/ABC/Stop-1.0.tar.gz', 'A/AB/ABC/Bar-2.0.tar.gz');
+	my($status, $asked, $done) = test_names(@names);
+
+	is($status, 0, 'an interrupted CPAN still succeeds');
+	is_deeply($asked, [@names[0, 1]], 'nothing more is tried');
+	is_deeply($done, [$names[0]], 'and only the finished one is noted');
 }
 
 # smoker's time limit must stop the tests

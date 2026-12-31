@@ -187,14 +187,14 @@ sub smoke_groups {
 subtest 'testing is in groups, each recorded as it finishes' => sub {
 	my $box = sandbox();
 	# The group holding DistF fails
-	my($output, $groups) = smoke_groups($box, 'case "$*" in *DistF-*) exit 1;; esac');
+	my($output, $groups) = smoke_groups($box, 'case "$*" in *DistF-*) exit 1;; esac; note_done "$1"');
 
 	is(scalar(@{$groups}), 3, 'three groups') or diag($output);
 	is_deeply([map { scalar(() = /\.tar\.gz/g) } @{$groups}], [5, 5, 2], 'group sizes');
 	like($groups->[0], qr/^none /, 'no time limit by default');
 	is_deeply([sort keys %{history($box)}], [sort @many[0 .. 4, 10, 11]], 'only the good groups recorded');
 
-	($output, $groups) = smoke_groups($box, 'exit 0');
+	($output, $groups) = smoke_groups($box, 'note_done "$1"');
 	is(scalar(@{$groups}), 1, 'only the failed group is tried again') or diag($output);
 	is(scalar(keys %{history($box)}), scalar(@many), 'all recorded');
 };
@@ -202,15 +202,27 @@ subtest 'testing is in groups, each recorded as it finishes' => sub {
 subtest 'a group which failed goes to the back of the queue' => sub {
 	my $box = sandbox();
 
-	smoke_groups($box, 'case "$*" in *DistA-*) exit 1;; esac');
+	smoke_groups($box, 'case "$*" in *DistA-*) exit 1;; esac; note_done "$1"');
 	my $json = JSON::PP->new();
 	my $saved = $json->decode(slurp(history_file($box)));
 	delete $saved->{$Config{'perlpath'}};
 	spew(history_file($box), $json->encode($saved));
 
-	my($output, $groups) = smoke_groups($box, 'exit 0');
-	like($groups->[0], qr/DistF-/, 'untried first') or diag($output);
-	like("@{$groups}", qr/DistL-.*DistA-.*DistE-[^-]*$/, 'failed last');
+	my($output, $groups) = smoke_groups($box, 'note_done "$1"');
+	like($groups->[0], qr/^none "\S*DistB-/, 'untried first') or diag($output);
+	like($groups->[-1], qr/DistA-1\.0\.tar\.gz"$/, 'only what stopped the group goes last');
+};
+
+# CPAN can stop part of the way through and still exit successfully
+subtest 'only what CPAN finished with is recorded' => sub {
+	foreach my $status(0, 1) {
+		my $box = sandbox();
+		# Finish the first two of the first group, and nothing else
+		my($output, $groups) = smoke_groups($box,
+			'case "$*" in *DistA-*) note_done "$(echo "$1" | cut -d, -f1-2)";; esac; ' . "exit $status");
+
+		is_deeply([sort keys %{history($box)}], [sort @many[0, 1]], "exit status $status") or diag($output);
+	}
 };
 
 subtest 'testing stops if testwrapper is already running' => sub {
@@ -223,7 +235,7 @@ subtest 'testing stops if testwrapper is already running' => sub {
 
 subtest '-t limits the time spent testing' => sub {
 	my $box = sandbox();
-	my($output, $groups) = smoke_groups($box, 'sleep 2', '-t', 3);
+	my($output, $groups) = smoke_groups($box, 'sleep 2; note_done "$1"', '-t', 3);
 
 	is(scalar(@{$groups}), 2, 'no group started after the limit') or diag($output);
 	like($groups->[0], qr/^[23]s /, 'testwrapper told how long it has');

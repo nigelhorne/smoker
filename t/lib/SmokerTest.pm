@@ -80,7 +80,8 @@ CONFIG
 }
 
 # Copy the programs into the sandbox, with a testwrapper that only exits with
-# the given status, or runs the given shell commands
+# the given status, or runs the given shell commands.  Those can call note_done
+# to say that CPAN finished with some names; an exit status of 0 notes them all
 sub copy_repo {
 	my($box, $status) = @_;
 	my $copy = File::Spec->catdir("$box->{'dir'}", 'repo');
@@ -90,7 +91,16 @@ sub copy_repo {
 		mkpath($dir);
 		copy("$root/$file", "$copy/$file") or die "$file: $!";
 	}
-	spew("$copy/bin/testwrapper", "#!/bin/sh\n" . (($status =~ /^\d+$/) ? "exit $status" : $status) . "\n");
+	my $script = $status;
+	if($status =~ /^\d+$/) {
+		$script = (($status == 0) ? "note_done \"\$1\"\n" : '') . "exit $status";
+	}
+	spew("$copy/bin/testwrapper", <<'WRAPPER' . "$script\n");
+#!/bin/sh
+note_done() {
+	echo "$1" | tr ',' '\n' | tr -d '"' >> "$TESTWRAPPER_DONE"
+}
+WRAPPER
 	chmod 0755, "$copy/bin/testwrapper";
 	$box->{'root'} = $copy;
 }
