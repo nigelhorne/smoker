@@ -20,7 +20,8 @@ close $probe;
 
 my $box = sandbox();
 $box->{'env'}{'STUB_EXIT_AFTER'} = 2;	# The start-up smoker, then our batch
-my $pid = start_script($box, 'smokerdaemon', ['-p', $port]);
+my $with = 'perl-5.42.0,perl-5.40.0-thread';
+my $pid = start_script($box, 'smokerdaemon', ['-p', $port, '-w', $with]);
 
 # Datagrams sent before the daemon is listening are lost
 my $tries = 0;
@@ -43,6 +44,10 @@ like($log, qr/\\"A\/AB\/ABC\/Good-1\.0\.tar\.gz\\"/, 'good name queued')
 	or diag(slurp($box->{'out'}), $log);
 unlike($log, qr/^exec .*Evil/m, 'shell metacharacters never reach the script');
 like($log, qr/syslog warning: Ignoring unsafe distribution name/, 'reported');
+
+like($log, qr/^run: perlbrew exec --with \Q$with\E \S+smoker$/m, '-w limits the start-up smoker');
+like($log, qr/^exec perlbrew exec --with \Q$with\E \S+testwrapper /m, 'and each batch');
+like($log, qr/^run: exec '\Q$^X\E' '\S+killgroup' /m, 'which can be stopped as a whole');
 
 # Started from cron, PERLBREW_ROOT is unset and PATH must gain perlbrew's bin
 my($path) = $log =~ /^PATH: (.+)$/m;
@@ -76,6 +81,19 @@ waitpid($pid, 0);
 alarm 0;
 is($? >> 8, 1, 'stopped by the signal handler');
 unlike(slurp($box->{'log'}), qr/lock released/, 'lock not released by the handler');
+
+$box = sandbox();
+$box->{'env'}{'STUB_EXIT_AFTER'} = 1;
+run_script($box, 'smokerdaemon', ['-p', $port]);
+like(slurp($box->{'log'}), qr/^run: perlbrew exec \S+smoker$/m, 'every perl without -w');
+
+foreach my $bad('', 'perl-5.42.0;id', 'perl-5.42.0 perl-5.40.0', 'perl-5.42.0,', '$(id)') {
+	$box = sandbox();
+	$box->{'env'}{'STUB_EXIT_AFTER'} = 1;
+	my($status, $output, $log) = run_script($box, 'smokerdaemon', ['-p', $port, '-w', $bad]);
+	isnt($status, 0, "-w '$bad' refused") or diag($output);
+	unlike($log, qr/^run: /m, 'nothing run');
+}
 
 $box = sandbox();
 $box->{'env'}{'STUB_MISSING'} = 1;

@@ -10,7 +10,9 @@ sub govern_process {
 
 	SmokerStub::record("PATH: $ENV{'PATH'}");
 	SmokerStub::record("run: $command");
-	if((-f $command) && open(SCRIPT, "<$command")) {
+	# A batch is run through killgroup, with the script as its last argument
+	my $script = ($command =~ /killgroup' .*?(\S+)$/) ? $1 : $command;
+	if((-f $script) && open(SCRIPT, "<$script")) {
 		SmokerStub::record(join('', <SCRIPT>));
 		close SCRIPT;
 	}

@@ -1,0 +1,59 @@
+#!/usr/bin/env perl
+
+# Author Nigel Horne: njh@bandsman.co.uk
+
+# Usage is subject to licence terms, as for smokerdaemon
+
+use strict;
+use warnings;
+
+die "Usage: $0 command [argument...]\n" unless(@ARGV);
+
+my $child;
+
+# Whoever stops us signals only this process, so pass it on to everything that
+#	the command has started
+local $SIG{ALRM} = local $SIG{HUP} = local $SIG{INT} = local $SIG{TERM} = sub {
+	if($child) {
+		kill 'CONT', -$child;
+		kill 'TERM', -$child;
+		sleep 2;	# IPC::Run kills us 5 seconds after its TERM
+		kill 'KILL', -$child;
+	}
+	exit 124;
+};
+
+$child = fork();
+die "fork: $!" unless(defined($child));
+if(!$child) {
+	setpgrp(0, 0);
+	exec { $ARGV[0] } @ARGV;
+	die "$ARGV[0]: $!";
+}
+setpgrp($child, $child);	# Both sides do this, so neither has to wait
+
+waitpid($child, 0);
+exit(($? & 127) ? (128 + ($? & 127)) : ($? >> 8));
+
+__END__
+
+=head1 NAME
+
+killgroup - run a command which can be stopped along with all that it starts
+
+=head1 SYNOPSIS
+
+killgroup command [argument...]
+
+=head1 DESCRIPTION
+
+Runs the command in a process group of its own.  On C<SIGALRM>, C<SIGHUP>,
+C<SIGINT> or C<SIGTERM> the whole group is sent C<SIGTERM>, then C<SIGKILL>,
+and the exit status is 124.  Otherwise it is the command's exit status.
+
+=head1 LIMITATIONS
+
+A process which moves itself to another process group is not stopped.  Nor is
+anything if B<killgroup> itself is sent C<SIGKILL>.
+
+=cut
