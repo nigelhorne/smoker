@@ -106,6 +106,7 @@ foreach my $module(@needfull) {
 }
 
 my $child;
+my $stop_requested;	# Set when something outside tells us to stop
 
 END {
 	if($child) {
@@ -393,6 +394,18 @@ if((-r $json_file) && open(my $fin, '<', $json_file)) {
 	close $fin;
 }
 
+# testwrapper notes here each distribution that CPAN finishes with.  The file
+#	outlives a run which is killed, so count what the last run left behind
+(my $perl_tag = $this_perl) =~ s/[^A-Za-z0-9._-]/_/g;
+my $done_file = File::Spec->catfile($homedir, ".cpan_smoker.done-$perl_tag");
+if(-e $done_file) {
+	my $when = (stat($done_file))[9];
+	foreach my $dist(keys %{read_names($done_file)}) {
+		$prev_tests->{$this_perl}->{$dist} = $when;
+		delete $prev_tests->{'attempted'}->{$this_perl}->{$dist};
+	}
+}
+
 if($ARGV[0]) {
 	# Unsure why this is needed as it's imported earlier, but without
 	# this, it complains that the routine recent() isn't known
@@ -541,11 +554,9 @@ foreach my $dist(@dists) {
 my $attempted = ($prev_tests->{'attempted'}->{$this_perl} ||= {});
 @queue = sort { ($attempted->{$a} || 0) <=> ($attempted->{$b} || 0) } @queue;
 
-# The shell writes testwrapper's exit status to one file, and testwrapper notes
-#	in the other each distribution that CPAN has finished with
+# The shell writes testwrapper's exit status here
 my $status_dir = File::Temp->newdir(DIR => $tmpdir);
 my $status_file = File::Spec->catfile("$status_dir", 'status');
-my $done_file = File::Spec->catfile("$status_dir", 'done');
 
 # Test a few at a time, so that what finishes is remembered even if the rest
 #	doesn't
@@ -604,6 +615,9 @@ while(@queue) {
 	$attempted->{$unfinished[0]} = $now if(@unfinished);
 	# Save now: cron may kill us before the next group is done
 	save_history();
+	unlink $done_file;	# Its names are now in the history
+
+	last if($stop_requested);
 }
 
 # kill '-CONT', getpgrp();	# Fails with no such signal
@@ -663,7 +677,7 @@ sub test_group {
 	my $record_status = "; echo \$? > '$status_file'";
 	my $timeout = 3000;
 
-	unlink $status_file, $done_file;
+	unlink $status_file;
 	local $ENV{'TESTWRAPPER_DONE'} = $done_file;
 	# testwrapper enforces the limit.  Don't interrupt someone using -i
 	local $ENV{'TESTWRAPPER_TIMEOUT'} = $ENV{'TESTWRAPPER_TIMEOUT'};
@@ -703,15 +717,25 @@ sub test_group {
 		}
 	}
 
-	my %done;
-	if(open(my $fin, '<', $done_file)) {
+	return ($status, read_names($done_file));
+}
+
+# Purpose: read the names which testwrapper has noted
+# Entry: the path of the file, which need not exist
+# Exit: a hashref whose keys are the names
+# Side effects: none
+sub read_names {
+	my $path = shift;
+	my %names;
+
+	if(open(my $fin, '<', $path)) {
 		while(my $name = <$fin>) {
 			chomp $name;
-			$done{$name} = 1;
+			$names{$name} = 1;
 		}
 		close $fin;
 	}
-	return ($status, \%done);
+	return \%names;
 }
 
 # Purpose: write what has been tested to ~/.cpan_smoker.rc
@@ -887,7 +911,13 @@ sub timed_system {
 	}
 	my $olddir = getcwd();
 	chdir $rundir;
-	my $rc = IPC::Cmd::run(command => \@command, timeout => $timeout, verbose => $opts{'v'});
+	my $started = time;
+	my($rc, $error) = IPC::Cmd::run(command => \@command, timeout => $timeout, verbose => $opts{'v'});
+	# IPC::Cmd takes over SIGALRM, so an alarm from outside, such as from the
+	#	timeout in crontab, looks like its own timeout arriving early
+	if(!$rc && defined($error) && ($error =~ /IPC::Cmd::TimeOut/) && ((time - $started) < $timeout)) {
+		$stop_requested = 1;
+	}
 	chdir $olddir;
 	return $rc;
 }
@@ -932,6 +962,11 @@ CPAN finished with, whether they passed or failed, are recorded in
 F<~/.cpan_smoker.rc>, even if the group as a whole failed or timed out.  The
 first one not finished is tried again after everything else, and those after it
 are tried on a later run.
+
+The names finished in the current group are noted in
+F<~/.cpan_smoker.done-*>, so if B<smoker> is stopped or killed, the next run of
+the same perl records them.  After a C<SIGALRM> from outside, no more groups
+are started.
 
 B<-t> stops testing after the given number of seconds.  No new group is
 started after that, and F<testwrapper> is told to stop the current one (where a

@@ -233,6 +233,50 @@ subtest 'testing stops if testwrapper is already running' => sub {
 	is_deeply(history($box), {}, 'nothing recorded');
 };
 
+# smoker's process ID, from testwrapper: its parent is the shell smoker started
+my $smoker_pid = '$(ps -o ppid= -p $PPID)';
+my $note_two = 'note_done "$(echo "$1" | cut -d, -f1-2)"';
+
+subtest 'what was finished is kept when smoker is killed' => sub {
+	plan(skip_all => 'needs Linux ps') unless($^O eq 'linux');
+
+	my $box = sandbox();
+	smoke_groups($box, "$note_two; kill -KILL $smoker_pid");
+	is_deeply(history($box), {}, 'killed before it could save');
+
+	my($output, $groups) = smoke_groups($box, 'note_done "$1"');
+	unlike("@{$groups}", qr/Dist[AB]-/, 'the finished two are not tested again') or diag($output);
+	ok(history($box)->{$many[0]}, 'and are recorded');
+	my @left = glob("$box->{'home'}/.cpan_smoker.done-*");
+	is(scalar(@left), 0, 'notes tidied away');
+};
+
+# Solaris runs commands with IPC::Cmd, which takes over SIGALRM
+subtest 'no more groups after an alarm from outside, using IPC::Cmd' => sub {
+	plan(skip_all => 'needs Linux ps') unless($^O eq 'linux');
+
+	my $box = sandbox();
+	# Make smoker think that this is Solaris
+	spew("$box->{'dir'}/FakeSolaris.pm", <<'FAKE');
+use Config;
+my %config = %Config;
+untie %Config::Config;
+%Config::Config = (%config, osname => 'solaris');
+1;
+FAKE
+	local $box->{'env'}{'PERL5LIB'} = "$box->{'dir'}:$box->{'env'}{'PERL5LIB'}";
+	copy_repo($box, "echo \"group \$*\" >> \"\$STUB_LOG\"\n$note_two; kill -ALRM $smoker_pid; sleep 1; exit 1");
+	$box->{'env'}{'STUB_RECENT'} = recent(@many);
+	my $pid = start_script($box, 'smoker', ['-f', '-d', '-v'], ['-MFakeSolaris']);
+	waitpid($pid, 0);
+	my($output, $log) = (slurp($box->{'out'}), slurp($box->{'log'}));
+
+	like($output, qr/^Mode: cmd$/m, 'using IPC::Cmd') or diag($output);
+	my @groups = $log =~ /^group (.+)$/mg;
+	is(scalar(@groups), 1, 'no second group') or diag($output);
+	is_deeply([sort keys %{history($box)}], [sort @many[0, 1]], 'finished names saved');
+};
+
 subtest '-t limits the time spent testing' => sub {
 	my $box = sandbox();
 	my($output, $groups) = smoke_groups($box, 'sleep 2; note_done "$1"', '-t', 3);
