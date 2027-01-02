@@ -1,0 +1,9 @@
+---
+# Override these in the inventory for a host with different perls.
+# perlbrew skips, without saying so, any perl here that is not installed.
+
+# The perl that smokerdaemon itself runs under
+smoker_daemon_perl: perl-5.32.1
+
+# The perls that smokerdaemon tests with (its -w option)
+smoker_test_perls: perl-5.44.0,perl-5.42.3,perl-5.40.5,perl-5.38.5,perl-5.36.3,perl-5.34.3,perl-5.32.1,perl-5.30.3,perl-5.28.3,perl-5.26.3,perl-5.24.4,perl-5.22.4,perl-5.20.3,perl-5.18.4
